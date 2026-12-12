@@ -85,6 +85,30 @@ jobs:
           assert "#define copy_to_kernel_nofault(" in block and "probe_kernel_write(" in block
           p.write_text(s[:start] + "/* Fogos: native backported copy_to_kernel_nofault API. */" + s[end:])
           PY
+          # Apply upstream legacy source backports before parallel Kbuild.
+          # Otherwise fs/namespace.o can be built before KSU inserts path_umount.
+          backports=$(mktemp)
+          export BACKPORT_MAKEFILE="$backports"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path("drivers/kernelsu/Kbuild")
+          s = p.read_text()
+          start = s.index("# some backports\n")
+          end = s.index("# SELinux drivers check\n", start)
+          block = s[start:end]
+          assert "CAN_UMOUNT =" in block and "PATH_UMOUNT =" in block
+          assert "$(shell sed -i" in block
+          Path(os.environ["BACKPORT_MAKEFILE"]).write_text(block + "\n.PHONY: apply\napply:\n\t@:\n")
+          p.write_text(s[:start] + "# Source backports applied before Kbuild by CI.\n\n" + s[end:])
+          PY
+          make --no-print-directory -f "$backports" srctree="$PWD" apply
+          rm -f "$backports"
+          grep -q '^static int can_umount(' fs/namespace.c
+          grep -q '^int path_umount(' fs/namespace.c
+          grep -q '^int path_umount(' fs/internal.h
+          git diff --stat
+          git diff -- fs/namespace.c fs/internal.h
           git -C KernelSU-Next diff --check
           git -C KernelSU-Next diff -- kernel/hook/patch_memory.c
           grep -q '^config KSU_SYSCALL_TABLE_HOOK$' drivers/kernelsu/Kconfig
@@ -103,6 +127,11 @@ jobs:
             grep -qx "CONFIG_${config}=y" out/.config
           done
           test "$(make -s "${args[@]}" kernelrelease)" = '5.4.302-moto-gfeec2c26a8e3'
+          # Make the preinit runner's UAPI headers available deterministically.
+          make -j"$(nproc)" "${args[@]}" headers_install
+          test -s out/usr/include/linux/unistd.h
+          git diff > ../lineage-ksu.patch
+          git -C KernelSU-Next diff > ../ksunext-local.patch
           # Temporary boot uses the existing vendor modules. Avoid rebuilding
           # and linking large .ko files; vmlinux modpost exports kernel CRCs.
           df -h "$GITHUB_WORKSPACE"
@@ -110,14 +139,28 @@ jobs:
           make -j"$(nproc)" "${args[@]}" Image
           test -s out/arch/arm64/boot/Image
           test -s out/Module.symvers
+          test -s out/System.map
+          python3 - <<'PY'
+          from pathlib import Path
+          import gzip
+          image = Path("out/arch/arm64/boot/Image").read_bytes()
+          assert image[56:60] == b"ARMd", "Not a raw ARM64 Image"
+          assert b"5.4.302-moto-gfeec2c26a8e3" in image
+          start = image.index(b"IKCFG_ST") + 8
+          end = image.index(b"IKCFG_ED", start)
+          cfg = set(gzip.decompress(image[start:end]).splitlines())
+          for key in ("KSU", "KSU_SYSCALL_TABLE_HOOK", "MODVERSIONS", "CFI_CLANG", "LTO_CLANG", "HEADERS_INSTALL"):
+              assert ("CONFIG_" + key + "=y").encode() in cfg, key
+          print("Verified Image:", len(image), "bytes")
+          PY
           df -h "$GITHUB_WORKSPACE"
           mkdir -p ../dist
           cp out/arch/arm64/boot/Image ../dist/Image
           cp out/.config ../dist/kernel-built.config
           cp out/Module.symvers ../dist/
-          cp ../clang-version.txt ../ksu-commit.txt ../dist/
+          cp ../clang-version.txt ../ksu-commit.txt ../lineage-ksu.patch ../ksunext-local.patch ../dist/
           cd ../dist
-          sha256sum Image kernel-built.config Module.symvers > SHA256SUMS
+          sha256sum Image kernel-built.config Module.symvers clang-version.txt ksu-commit.txt lineage-ksu.patch ksunext-local.patch > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: fogos-ksunext-experimental
