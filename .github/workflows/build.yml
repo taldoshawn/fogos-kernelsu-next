@@ -12,9 +12,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
+      - name: Free disk on ephemeral runner
+        run: |
+          set -euxo pipefail
+          df -h "$GITHUB_WORKSPACE"
+          # These preinstalled SDKs are not used by this kernel build.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift
+          sudo apt-get clean
+          df -h "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v4
       - name: Dependencies
         run: sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev libdw-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio rsync jq zstd lz4
+      - name: Clean package cache and check available space
+        run: |
+          sudo apt-get clean
+          df -h "$GITHUB_WORKSPACE"
       - name: Fetch exact LineageOS source
         run: |
           set -euxo pipefail
@@ -91,7 +103,14 @@ jobs:
             grep -qx "CONFIG_${config}=y" out/.config
           done
           test "$(make -s "${args[@]}" kernelrelease)" = '5.4.302-moto-gfeec2c26a8e3'
-          make -j"$(nproc)" "${args[@]}" Image modules
+          # Temporary boot uses the existing vendor modules. Avoid rebuilding
+          # and linking large .ko files; vmlinux modpost exports kernel CRCs.
+          df -h "$GITHUB_WORKSPACE"
+          ulimit -c 0
+          make -j"$(nproc)" "${args[@]}" Image
+          test -s out/arch/arm64/boot/Image
+          test -s out/Module.symvers
+          df -h "$GITHUB_WORKSPACE"
           mkdir -p ../dist
           cp out/arch/arm64/boot/Image ../dist/Image
           cp out/.config ../dist/kernel-built.config
