@@ -1,0 +1,84 @@
+name: Fogos KernelSU Next - experimental
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - kernel.config
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev libdw-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio rsync jq zstd lz4
+      - name: Fetch exact LineageOS source
+        run: |
+          set -euxo pipefail
+          echo 'fe46d5ac2433bda1edd580432bee2b0afd1056c636b17f1e448d852a1691bcd4  kernel.config' | sha256sum -c -
+          sha=$(curl -fsSL https://api.github.com/repos/LineageOS/android_kernel_motorola_sm6375/commits/feec2c26a8e3 | jq -er .sha)
+          [[ "$sha" == feec2c26a8e3* ]]
+          git init kernel
+          git -C kernel remote add origin https://github.com/LineageOS/android_kernel_motorola_sm6375.git
+          git -C kernel fetch --depth=1 origin "$sha"
+          git -C kernel checkout --detach FETCH_HEAD
+      - name: Fetch Android clang
+        run: |
+          set -euxo pipefail
+          git init clang-src
+          git -C clang-src remote add origin https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C clang-src config core.sparseCheckout true
+          printf '/clang-r596125/\n' > clang-src/.git/info/sparse-checkout
+          git -C clang-src fetch --depth=1 --filter=blob:none origin f60b8b55282f002f594f452ce22dfd6cf1fd7e3c
+          git -C clang-src checkout --detach FETCH_HEAD
+          clang-src/clang-r596125/bin/clang --version | tee clang-version.txt
+          grep -q 'clang version 22.0.2' clang-version.txt
+          echo "$PWD/clang-src/clang-r596125/bin" >> "$GITHUB_PATH"
+      - name: Integrate legacy KernelSU Next
+        run: |
+          set -euxo pipefail
+          cd kernel
+          git clone --depth=1 --branch legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          git -C KernelSU-Next rev-parse HEAD | tee ../ksu-commit.txt
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("drivers/Kconfig")
+          s = p.read_text()
+          i = s.rfind("endmenu")
+          assert i != -1
+          p.write_text(s[:i] + 'source "drivers/kernelsu/Kconfig"\n' + s[i:])
+          PY
+          grep -q '^config KSU_SYSCALL_TABLE_HOOK$' drivers/kernelsu/Kconfig
+          mkdir -p out
+          cp ../kernel.config out/.config
+          printf '%s' '-gfeec2c26a8e3' > .scmversion
+          scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
+      - name: Configure and build
+        run: |
+          set -euxo pipefail
+          cd kernel
+          export ARCH=arm64
+          args=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-)
+          make "${args[@]}" olddefconfig
+          for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
+            grep -qx "CONFIG_${config}=y" out/.config
+          done
+          test "$(make -s "${args[@]}" kernelrelease)" = '5.4.302-moto-gfeec2c26a8e3'
+          make -j"$(nproc)" "${args[@]}" Image modules
+          mkdir -p ../dist
+          cp out/arch/arm64/boot/Image ../dist/Image
+          cp out/.config ../dist/kernel-built.config
+          cp out/Module.symvers ../dist/
+          cp ../clang-version.txt ../ksu-commit.txt ../dist/
+          cd ../dist
+          sha256sum Image kernel-built.config Module.symvers > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fogos-ksunext-experimental
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
