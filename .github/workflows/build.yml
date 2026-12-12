@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - kernel.config
+      - .github/workflows/build.yml
 permissions:
   contents: read
 jobs:
@@ -40,7 +41,10 @@ jobs:
         run: |
           set -euxo pipefail
           cd kernel
-          git clone --depth=1 --branch legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          git init KernelSU-Next
+          git -C KernelSU-Next remote add origin https://github.com/KernelSU-Next/KernelSU-Next.git
+          git -C KernelSU-Next fetch --depth=1 origin e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+          git -C KernelSU-Next checkout --detach FETCH_HEAD
           git -C KernelSU-Next rev-parse HEAD | tee ../ksu-commit.txt
           ln -s ../KernelSU-Next/kernel drivers/kernelsu
           printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
@@ -52,7 +56,55 @@ jobs:
           assert i != -1
           p.write_text(s[:i] + 'source "drivers/kernelsu/Kconfig"\n' + s[i:])
           PY
-          grep -q '^config KSU_SYSCALL_TABLE_HOOK$' drivers/kernelsu/Kconfig
+          # Fogos 5.4 has the newer nofault API backported. Remove the stale
+          # version-only alias so the original kernel function is used.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          header = Path("include/linux/uaccess.h").read_text()
+          implementation = Path("mm/maccess.c").read_text()
+          assert re.search(r"long\s+notrace\s+copy_to_kernel_nofault\s*\(", header)
+          assert re.search(r"long\s+copy_to_kernel_nofault\s*\(", implementation)
+          p = Path("drivers/kernelsu/hook/patch_memory.c")
+          s = p.read_text()
+          start = s.index("#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)")
+          end = s.index("#endif", start) + len("#endif")
+          block = s[start:end]
+          assert "#define copy_to_kernel_nofault(" in block and "probe_kernel_write(" in block
+          p.write_text(s[:start] + "/* Fogos: native backported copy_to_kernel_nofault API. */" + s[end:])
+          PY
+          git -C KernelSU-Next diff --check
+          git -C KernelSU-Next diff -- kernel/hook/patch_memory.c
+          grep -q '^config KSU_SYSCALL_TABLE_HOOK          mkdir -p out
+          cp ../kernel.config out/.config
+          printf '%s' '-gfeec2c26a8e3' > .scmversion
+          scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
+      - name: Configure and build
+        run: |
+          set -euxo pipefail
+          cd kernel
+          export ARCH=arm64
+          args=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-)
+          make "${args[@]}" olddefconfig
+          for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
+            grep -qx "CONFIG_${config}=y" out/.config
+          done
+          test "$(make -s "${args[@]}" kernelrelease)" = '5.4.302-moto-gfeec2c26a8e3'
+          make -j"$(nproc)" "${args[@]}" Image modules
+          mkdir -p ../dist
+          cp out/arch/arm64/boot/Image ../dist/Image
+          cp out/.config ../dist/kernel-built.config
+          cp out/Module.symvers ../dist/
+          cp ../clang-version.txt ../ksu-commit.txt ../dist/
+          cd ../dist
+          sha256sum Image kernel-built.config Module.symvers > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fogos-ksunext-experimental
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+ drivers/kernelsu/Kconfig
           mkdir -p out
           cp ../kernel.config out/.config
           printf '%s' '-gfeec2c26a8e3' > .scmversion
