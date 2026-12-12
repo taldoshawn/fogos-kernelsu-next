@@ -118,16 +118,16 @@ jobs:
           # for sucompat. Do not change manager authentication or SELinux.
           python3 - <<'PY'
           from pathlib import Path
-          
+
           def replace_once(path, old, new):
               p = Path(path)
               s = p.read_text()
               assert s.count(old) == 1, (path, old, s.count(old))
               p.write_text(s.replace(old, new, 1))
-          
+
           def before(path, anchor, insertion):
               replace_once(path, anchor, insertion + anchor)
-          
+
           guard = "#ifdef CONFIG_KSU_SYSCALL_TABLE_HOOK\n"
           end = "#endif\n"
           # Official non-GKI reboot hook, using the exact pinned driver signature.
@@ -137,7 +137,7 @@ jobs:
                  guard + "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n" + end + "\n")
           before(p, "\t/* We only trust the superuser with rebooting the system. */",
                  guard + "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n" + end + "\n")
-          
+
           # The exact revision separates boot-stage tracking from sucompat.
           # Track native and compat exec through their common function, using the
           # actual struct user_arg_ptr layout; no fabricated argv or duplicate su hooks.
@@ -146,7 +146,7 @@ jobs:
                  guard + "extern bool ksu_execveat_hook;\nextern int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr, struct user_arg_ptr *argv, struct user_arg_ptr *envp, int *flags);\n" + end + "\n")
           before(p, "\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);",
                  guard + "\tif (unlikely(READ_ONCE(ksu_execveat_hook)) && current_uid().val == 0 && !IS_ERR_OR_NULL(filename))\n\t\tksu_handle_execveat_ksud(&fd, &filename, &argv, &envp, &flags);\n" + end)
-          
+
           # Use the current upstream read handler (one fd argument, not the
           # older documentation's three arguments). Only PID 1 reads init.rc.
           p = "fs/read_write.c"
@@ -154,7 +154,7 @@ jobs:
                  guard + "extern bool ksu_init_rc_hook;\nextern void ksu_handle_sys_read(unsigned int fd);\n" + end + "\n")
           replace_once(p, "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n{\n\treturn ksys_read(fd, buf, count);",
                  "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n{\n" + guard + "\tif (unlikely(READ_ONCE(ksu_init_rc_hook)) && current->pid == 1)\n\t\tksu_handle_sys_read(fd);\n" + end + "\treturn ksys_read(fd, buf, count);")
-          
+
           # Match the pinned runtime's stat post-handler signatures. Invoke them
           # only for successful init fstat, after copying the original stat.
           p = "fs/stat.c"
@@ -166,7 +166,7 @@ jobs:
                  guard + "extern bool ksu_init_rc_hook;\nextern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n" + end + "\n")
           replace_once(p, "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n{\n\tstruct kstat stat;\n\tint error = vfs_fstat(fd, &stat);\n\n\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n\n\treturn error;",
                  "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n{\n\tstruct kstat stat;\n\tint error = vfs_fstat(fd, &stat);\n\n\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n" + guard + "\tif (!error && current->pid == 1 && READ_ONCE(ksu_init_rc_hook))\n\t\tksu_handle_fstat64_ret(&fd, &statbuf);\n" + end + "\n\treturn error;")
-          
+
           # Restore the upstream volume-down safe-mode hook for non-kprobe mode.
           p = "drivers/input/input.c"
           before(p, "static void input_handle_event(struct input_dev *dev,",
@@ -177,7 +177,8 @@ jobs:
           PY
           git diff --check
           git diff -- kernel/reboot.c fs/exec.c fs/read_write.c fs/stat.c drivers/input/input.c
-          grep -q '^config KSU_SYSCALL_TABLE_HOOK          mkdir -p out
+          grep -q '^config KSU_SYSCALL_TABLE_HOOK$' drivers/kernelsu/Kconfig
+          mkdir -p out
           cp ../kernel.config out/.config
           printf '%s' '-gfeec2c26a8e3' > .scmversion
           scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
@@ -232,62 +233,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fogos-ksunext-legacy-v2
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
- drivers/kernelsu/Kconfig
-          mkdir -p out
-          cp ../kernel.config out/.config
-          printf '%s' '-gfeec2c26a8e3' > .scmversion
-          scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
-      - name: Configure and build
-        run: |
-          set -euxo pipefail
-          cd kernel
-          export ARCH=arm64
-          args=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-)
-          make "${args[@]}" olddefconfig
-          for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
-            grep -qx "CONFIG_${config}=y" out/.config
-          done
-          test "$(make -s "${args[@]}" kernelrelease)" = '5.4.302-moto-gfeec2c26a8e3'
-          # Make the preinit runner's UAPI headers available deterministically.
-          make -j"$(nproc)" "${args[@]}" headers_install
-          test -s out/usr/include/linux/unistd.h
-          git diff > ../lineage-ksu.patch
-          git -C KernelSU-Next diff > ../ksunext-local.patch
-          # Temporary boot uses the existing vendor modules. Avoid rebuilding
-          # and linking large .ko files; vmlinux modpost exports kernel CRCs.
-          df -h "$GITHUB_WORKSPACE"
-          ulimit -c 0
-          make -j"$(nproc)" "${args[@]}" Image
-          test -s out/arch/arm64/boot/Image
-          test -s out/Module.symvers
-          test -s out/System.map
-          python3 - <<'PY'
-          from pathlib import Path
-          import gzip
-          image = Path("out/arch/arm64/boot/Image").read_bytes()
-          assert image[56:60] == b"ARMd", "Not a raw ARM64 Image"
-          assert b"5.4.302-moto-gfeec2c26a8e3" in image
-          start = image.index(b"IKCFG_ST") + 8
-          end = image.index(b"IKCFG_ED", start)
-          cfg = set(gzip.decompress(image[start:end]).splitlines())
-          for key in ("KSU", "KSU_SYSCALL_TABLE_HOOK", "MODVERSIONS", "CFI_CLANG", "LTO_CLANG", "HEADERS_INSTALL"):
-              assert ("CONFIG_" + key + "=y").encode() in cfg, key
-          print("Verified Image:", len(image), "bytes")
-          PY
-          df -h "$GITHUB_WORKSPACE"
-          mkdir -p ../dist
-          cp out/arch/arm64/boot/Image ../dist/Image
-          cp out/.config ../dist/kernel-built.config
-          cp out/Module.symvers ../dist/
-          cp ../clang-version.txt ../ksu-commit.txt ../lineage-ksu.patch ../ksunext-local.patch ../dist/
-          cd ../dist
-          sha256sum Image kernel-built.config Module.symvers clang-version.txt ksu-commit.txt lineage-ksu.patch ksunext-local.patch > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fogos-ksunext-experimental
           path: dist/
           if-no-files-found: error
           retention-days: 7
