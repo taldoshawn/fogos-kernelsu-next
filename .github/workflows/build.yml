@@ -75,36 +75,7 @@ jobs:
           PY
           git -C KernelSU-Next diff --check
           git -C KernelSU-Next diff -- kernel/hook/patch_memory.c
-          grep -q '^config KSU_SYSCALL_TABLE_HOOK          mkdir -p out
-          cp ../kernel.config out/.config
-          printf '%s' '-gfeec2c26a8e3' > .scmversion
-          scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
-      - name: Configure and build
-        run: |
-          set -euxo pipefail
-          cd kernel
-          export ARCH=arm64
-          args=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-)
-          make "${args[@]}" olddefconfig
-          for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
-            grep -qx "CONFIG_${config}=y" out/.config
-          done
-          test "$(make -s "${args[@]}" kernelrelease)" = '5.4.302-moto-gfeec2c26a8e3'
-          make -j"$(nproc)" "${args[@]}" Image modules
-          mkdir -p ../dist
-          cp out/arch/arm64/boot/Image ../dist/Image
-          cp out/.config ../dist/kernel-built.config
-          cp out/Module.symvers ../dist/
-          cp ../clang-version.txt ../ksu-commit.txt ../dist/
-          cd ../dist
-          sha256sum Image kernel-built.config Module.symvers > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fogos-ksunext-experimental
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
- drivers/kernelsu/Kconfig
+          grep -q '^config KSU_SYSCALL_TABLE_HOOK$' drivers/kernelsu/Kconfig
           mkdir -p out
           cp ../kernel.config out/.config
           printf '%s' '-gfeec2c26a8e3' > .scmversion
