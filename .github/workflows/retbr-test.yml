@@ -70,6 +70,19 @@ jobs:
           start = s.index("# some backports\n")
           end = s.index("# SELinux drivers check\n", start)
           block = s[start:end]
+          # Motorola 5.4 has no filter_count field. Preserve its original
+          # struct layout, and skip only the write to that absent counter.
+          native = Path("include/linux/seccomp.h")
+          assert "filter_count" not in native.read_text()
+          pos = block.index('ifneq ($(shell grep -q "atomic_t filter_count;"')
+          stop = block.index("# security/selinux backports", pos)
+          assert block[pos:stop].count("endif") == 1
+          block = block[:pos] + block[stop:]
+          profile = Path("drivers/kernelsu/policy/app_profile.c")
+          old = "    atomic_set(&current->seccomp.filter_count, 0);"
+          body = profile.read_text()
+          assert body.count(old) == 1
+          profile.write_text(body.replace(old, "    /* No filter_count in this stock 5.4 kernel. */"))
           assert "CAN_UMOUNT =" in block and "PATH_UMOUNT =" in block
           assert "$(shell sed -i" in block
           Path(os.environ["BACKPORT_MAKEFILE"]).write_text(block + "\n.PHONY: apply\napply:\n\t@:\n")
@@ -80,6 +93,7 @@ jobs:
           grep -q '^static int can_umount(' fs/namespace.c
           grep -q '^int path_umount(' fs/namespace.c
           grep -q '^int path_umount(' fs/internal.h
+          git diff --exit-code -- include/linux/seccomp.h kernel/seccomp.c
           git diff --stat
           git diff -- fs/namespace.c fs/internal.h
           git -C KernelSU-Next diff --check
