@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   verificar:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:
       ZIP: RETBR_XT2363-1_FOGOS_G_V1UGS35H.75_14_6_2_4_subsidy_DEFAULT_regulatory_DEFAULT_cid50_CFC.xml.zip
@@ -17,18 +17,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(printf '%s' "$ZIP" | cut -d_ -f5-8 | tr '_' '-')
+          version=$(printf '%s' "$ZIP" | cut -d_ -f5-9 | tr '_' '-')
           test "$version" = V1UGS35H.75-14-6-2-4
-          git ls-remote --tags --refs https://github.com/MotorolaMobilityLLC/kernel-msm.git '*V1UGS35H.75*' > tags.txt
+          git ls-remote --tags --refs https://github.com/MotorolaMobilityLLC/kernel-msm.git  > all-tags.txt
+          grep -E 'V1UGS35H[.]75|^a0de13f1d3b1' all-tags.txt > tags.txt
           test -s tags.txt
           {
             echo "### $ZIP"
             echo '~~~'
-            cut -f2 tags.txt | sort -V
+            sort -k2V tags.txt
             echo '~~~'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           if ! cut -f2 tags.txt | grep -Fx "refs/tags/MMI-$version"; then
             echo "Tag exata MMI-$version ausente. Compilação bloqueada." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo 'Tag encontrada. O boot.img ainda precisa ser conferido.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Tag encontrada. Conferir a revisão do código antes de compilar.' >> "$GITHUB_STEP_SUMMARY"
