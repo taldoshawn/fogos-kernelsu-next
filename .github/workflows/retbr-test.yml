@@ -25,12 +25,13 @@ jobs:
           set -eu
           echo '3507aa2a8f57fe6cdae710fde17c9383fc8c56451602e74cfb175de5de88e600  stock/V1UGS35H.75-14-6-2-4/kernel.config' | sha256sum -c -
           sudo apt-get update -qq
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev libdw-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio rsync jq zstd lz4
+          sudo apt-get install --no-install-recommends -y bc bison flex libssl-dev libelf-dev libncurses-dev libdw-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio rsync jq zstd lz4
       - name: Fetch Motorola candidate and matching techpacks
         run: |
           set -euo pipefail
           git clone -q --depth=1 --branch "$TAG" https://github.com/MotorolaMobilityLLC/kernel-msm.git kernel
-          test "$(git -C kernel rev-parse HEAD)" = 8fa483eb223290069e4618f35b1b80d7b5689030
+          test "$(git -C kernel rev-parse HEAD)" = 41ecb324a367c00441c368e1dc58444b38023679
+          test "$(git -C kernel rev-parse "$TAG")" = 8fa483eb223290069e4618f35b1b80d7b5689030
           for tp in audio camera display video dataipa; do
             repo=kernel-msm-5.4-techpack-$tp
             if [ "$tp" = dataipa ]; then repo=kernel-msm-techpack-dataipa; fi
@@ -270,9 +271,14 @@ jobs:
           scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
       - name: Android Clang
         run: |
-          set -eu
+          set -euo pipefail
           mkdir clang
-          curl -fLsS --retry 2 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz | tar xz -C clang
+          if ! curl -fLsS --retry 1 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz | tar xz -C clang; then
+            git clone --depth=1 --branch android12-release --filter=blob:none --sparse https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang-tree
+            git -C clang-tree sparse-checkout set clang-r416183b
+            mv clang clang-incomplete
+            ln -s clang-tree/clang-r416183b clang
+          fi
           clang/bin/clang --version | tee clang-version.txt
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
       - name: Configure and build
