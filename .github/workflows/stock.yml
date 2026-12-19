@@ -1,0 +1,56 @@
+name: Fogos Motorola RETBR - verificar fontes e firmware
+on:
+  push:
+    branches: [motorola-stock]
+    paths: [.github/workflows/stock.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verificar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Conferir código da Motorola e localizar configurações
+        run: |
+          set -euo pipefail
+          tag=MMI-V1UGS35H.75-14-3-12
+          git clone -q --no-checkout --depth 1 --filter=blob:none --branch "$tag" https://github.com/MotorolaMobilityLLC/kernel-msm.git source
+          cd source
+          git show HEAD:Makefile | sed -n '1,6p' > ../version.txt
+          grep -qx 'VERSION = 5' ../version.txt
+          grep -qx 'PATCHLEVEL = 4' ../version.txt
+          grep -qx 'SUBLEVEL = 295' ../version.txt
+          git ls-tree -r --name-only HEAD > ../files.txt
+          {
+            echo "### Motorola $tag"
+            git rev-parse HEAD
+            echo '~~~'
+            cat ../version.txt
+            grep -Ei '^(arch/arm64/configs/.*(fogos|holi|sm6375|blair|yupik)|build.config.*(msm|holi|fogos)|.*fogos.*config)' ../files.txt || echo 'Sem configuração específica identificada'
+            echo '~~~'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Procurar apenas o ZIP XT2363-1 RETBR cid50
+        run: |
+          python3 - <<'PY'
+          from urllib.request import urlopen
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin
+          import os
+          base = 'https://mirrors.lolinet.com/firmware/lenomola/2023/fogos/official/RETBR/'
+          name = 'XT2363-1_FOGOS_RETBR_15_V1UGS35H.75-14-3-12_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip'
+          links = set()
+          class Index(HTMLParser):
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'a':
+                      links.add(urljoin(base, dict(attrs).get('href') or ''))
+          with urlopen(base, timeout=30) as response:
+              Index().feed(response.read().decode())
+          if not any(u.startswith(base+'XT2363-1_') for u in links):
+              raise SystemExit('Índice indisponível ou formato desconhecido')
+          result = ('Candidato sem validação: '+base+name if base+name in links else 'ZIP exato ausente no índice RETBR do Lolinet.')
+          print(result)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              print(result, file=out)
+              print('Somente diagnóstico. Nenhuma imagem de boot foi gerada.', file=out)
+          PY
