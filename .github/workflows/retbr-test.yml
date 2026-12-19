@@ -267,7 +267,7 @@ jobs:
           mkdir -p out
           cp ../stock/V1UGS35H.75-14-6-2-4/kernel.config out/.config
           : > .scmversion
-          scripts/config --file out/.config --set-str LOCALVERSION '-moto-17304-ga0de13f1d3b1' -d LOCALVERSION_AUTO -d DEBUG_INFO
+          scripts/config --file out/.config --set-str LOCALVERSION '-moto-17304-ga0de13f1d3b1' -d LOCALVERSION_AUTO -d DEBUG_INFO -d COMPAT_VDSO -d RELR
           scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
       - uses: actions/cache@v4
         id: clangcache
@@ -296,8 +296,9 @@ jobs:
           set -euxo pipefail
           cd kernel
           export ARCH=arm64
-          args=(CC_COMPAT=arm-linux-gnueabi-gcc O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=clang)
+          args=(O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=clang)
           make "${args[@]}" olddefconfig
+          if grep -Eq "^CONFIG_(COMPAT_VDSO|RELR)=y" out/.config; then exit 1; fi
           for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
             grep -qx "CONFIG_${config}=y" out/.config
           done
@@ -351,4 +352,20 @@ jobs:
         with:
           name: retbr-abi
           path: report/
+          retention-days: 2
+      - name: Verify stock exports before retaining an experimental build
+        run: |
+          set -eu
+          echo 'fc2fc7da13d97cfb998ebc3f62f0620271b34ff7f22087d40ab71d05536bf8d7  report/exports' | sha256sum -c -
+          mkdir experimental
+          cp kernel/out/arch/arm64/boot/Image experimental/
+          cp kernel/out/.config experimental/candidate.config
+          cp motorola-ksu.patch ksunext-local.patch clang-version.txt ksu-commit.txt experimental/
+          cd experimental
+          echo 'RETBR 6-2-4 test only. Source 3-6. No boot test. Not for LineageOS. Do not flash.' > README.txt
+          sha256sum Image candidate.config *.patch > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-retbr-unbooted
+          path: experimental/
           retention-days: 2
