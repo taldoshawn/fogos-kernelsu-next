@@ -269,7 +269,13 @@ jobs:
           : > .scmversion
           scripts/config --file out/.config --set-str LOCALVERSION '-moto-17304-ga0de13f1d3b1' -d LOCALVERSION_AUTO -d DEBUG_INFO
           scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
+      - uses: actions/cache@v4
+        id: clangcache
+        with:
+          path: clang
+          key: aosp-android12-release-r416183b-v1
       - name: Android Clang
+        if: steps.clangcache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir clang
@@ -279,14 +285,18 @@ jobs:
             mv clang clang-incomplete
             ln -s clang-tree/clang-r416183b clang
           fi
+      - name: Check compiler
+        run: |
+          arm-linux-gnueabi-gcc --version
           clang/bin/clang --version | tee clang-version.txt
+          grep -q 'clang version 12.0.5' clang-version.txt
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
       - name: Configure and build
         run: |
           set -euxo pipefail
           cd kernel
           export ARCH=arm64
-          args=(O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=clang)
+          args=(CC_COMPAT=arm-linux-gnueabi-gcc O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=clang)
           make "${args[@]}" olddefconfig
           for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
             grep -qx "CONFIG_${config}=y" out/.config
