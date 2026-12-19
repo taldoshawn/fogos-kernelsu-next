@@ -1,0 +1,338 @@
+name: RETBR 6-2-4 - experimental kernel ABI test
+on:
+  push:
+    branches: [motorola-stock]
+    paths: [.github/workflows/retbr-test.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fogos-retbr-test
+  cancel-in-progress: true
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/motorola-stock'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      TAG: MMI-V1UGS35H.75-14-3-6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check configuration and install dependencies
+        run: |
+          set -eu
+          echo '3507aa2a8f57fe6cdae710fde17c9383fc8c56451602e74cfb175de5de88e600  stock/V1UGS35H.75-14-6-2-4/kernel.config' | sha256sum -c -
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev libdw-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio rsync jq zstd lz4
+      - name: Fetch Motorola candidate and matching techpacks
+        run: |
+          set -euo pipefail
+          git clone -q --depth=1 --branch "$TAG" https://github.com/MotorolaMobilityLLC/kernel-msm.git kernel
+          test "$(git -C kernel rev-parse HEAD)" = 8fa483eb223290069e4618f35b1b80d7b5689030
+          for tp in audio camera display video dataipa; do
+            repo=kernel-msm-5.4-techpack-$tp
+            if [ "$tp" = dataipa ]; then repo=kernel-msm-techpack-dataipa; fi
+            git clone -q --depth=1 --branch "$TAG" "https://github.com/MotorolaMobilityLLC/$repo.git" kernel/techpack/$tp
+            git -C kernel/techpack/$tp rev-parse HEAD
+          done
+          df -h .
+      - name: Integrate legacy KernelSU Next
+        run: |
+          set -euxo pipefail
+          cd kernel
+          git init KernelSU-Next
+          git -C KernelSU-Next remote add origin https://github.com/KernelSU-Next/KernelSU-Next.git
+          git -C KernelSU-Next fetch --depth=1 origin e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+          git -C KernelSU-Next checkout --detach FETCH_HEAD
+          git -C KernelSU-Next rev-parse HEAD | tee ../ksu-commit.txt
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("drivers/Kconfig")
+          s = p.read_text()
+          i = s.rfind("endmenu")
+          assert i != -1
+          p.write_text(s[:i] + 'source "drivers/kernelsu/Kconfig"\n' + s[i:])
+          PY
+          # Apply upstream legacy source backports before parallel Kbuild.
+          # Otherwise fs/namespace.o can be built before KSU inserts path_umount.
+          backports=$(mktemp)
+          export BACKPORT_MAKEFILE="$backports"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path("drivers/kernelsu/Kbuild")
+          s = p.read_text()
+          start = s.index("# some backports\n")
+          end = s.index("# SELinux drivers check\n", start)
+          block = s[start:end]
+          assert "CAN_UMOUNT =" in block and "PATH_UMOUNT =" in block
+          assert "$(shell sed -i" in block
+          Path(os.environ["BACKPORT_MAKEFILE"]).write_text(block + "\n.PHONY: apply\napply:\n\t@:\n")
+          p.write_text(s[:start] + "# Source backports applied before Kbuild by CI.\n\n" + s[end:])
+          PY
+          make --no-print-directory -f "$backports" srctree="$PWD" apply
+          rm -f "$backports"
+          grep -q '^static int can_umount(' fs/namespace.c
+          grep -q '^int path_umount(' fs/namespace.c
+          grep -q '^int path_umount(' fs/internal.h
+          git diff --stat
+          git diff -- fs/namespace.c fs/internal.h
+          git -C KernelSU-Next diff --check
+          git -C KernelSU-Next diff -- kernel/hook/patch_memory.c
+          # The legacy syscall-table mode in the pinned revision only hooks
+          # execve/execveat/faccessat/newfstatat. Its reboot and boot-stage
+          # handlers otherwise have no call sites. Add explicit, built-in
+          # hooks to the exact Fogos source, keeping the existing table mode
+          # for sucompat. Do not change manager authentication or SELinux.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              p.write_text(s.replace(old, new, 1))
+
+          def before(path, anchor, insertion):
+              replace_once(path, anchor, insertion + anchor)
+
+          guard = "#ifdef CONFIG_KSU_SYSCALL_TABLE_HOOK\n"
+          end = "#endif\n"
+          # Official non-GKI reboot hook, using the exact pinned driver signature.
+          # Keep the original CAP_SYS_BOOT and reboot magic checks untouched.
+          p = "kernel/reboot.c"
+          before(p, "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
+                 guard + "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n" + end + "\n")
+          before(p, "\t/* We only trust the superuser with rebooting the system. */",
+                 guard + "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n" + end + "\n")
+
+          # The exact revision separates boot-stage tracking from sucompat.
+          # Track native and compat exec through their common function, using the
+          # actual struct user_arg_ptr layout; no fabricated argv or duplicate su hooks.
+          p = "fs/exec.c"
+          before(p, "static int do_execveat_common(int fd, struct filename *filename,",
+                 guard + "extern bool ksu_execveat_hook;\nextern int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr, struct user_arg_ptr *argv, struct user_arg_ptr *envp, int *flags);\n" + end + "\n")
+          before(p, "\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);",
+                 guard + "\tif (unlikely(READ_ONCE(ksu_execveat_hook)) && current_uid().val == 0 && !IS_ERR_OR_NULL(filename))\n\t\tksu_handle_execveat_ksud(&fd, &filename, &argv, &envp, &flags);\n" + end)
+
+          # Use the current upstream read handler (one fd argument, not the
+          # older documentation's three arguments). Only PID 1 reads init.rc.
+          p = "fs/read_write.c"
+          before(p, "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)",
+                 guard + "extern bool ksu_init_rc_hook;\nextern void ksu_handle_sys_read(unsigned int fd);\n" + end + "\n")
+          replace_once(p, "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n{\n\treturn ksys_read(fd, buf, count);",
+                 "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n{\n" + guard + "\tif (unlikely(READ_ONCE(ksu_init_rc_hook)) && current->pid == 1)\n\t\tksu_handle_sys_read(fd);\n" + end + "\treturn ksys_read(fd, buf, count);")
+
+          # Match the pinned runtime's stat post-handler signatures. Invoke them
+          # only for successful init fstat, after copying the original stat.
+          p = "fs/stat.c"
+          before(p, "SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)",
+                 guard + "extern bool ksu_init_rc_hook;\nextern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n" + end + "\n")
+          replace_once(p, "\tif (!error)\n\t\terror = cp_new_stat(&stat, statbuf);\n\n\treturn error;\n}\n#endif",
+                 "\tif (!error)\n\t\terror = cp_new_stat(&stat, statbuf);\n" + guard + "\tif (!error && current->pid == 1 && READ_ONCE(ksu_init_rc_hook))\n\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n" + end + "\n\treturn error;\n}\n#endif")
+          before(p, "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)",
+                 guard + "extern bool ksu_init_rc_hook;\nextern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n" + end + "\n")
+          replace_once(p, "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n{\n\tstruct kstat stat;\n\tint error = vfs_fstat(fd, &stat);\n\n\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n\n\treturn error;",
+                 "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n{\n\tstruct kstat stat;\n\tint error = vfs_fstat(fd, &stat);\n\n\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n" + guard + "\tif (!error && current->pid == 1 && READ_ONCE(ksu_init_rc_hook))\n\t\tksu_handle_fstat64_ret(&fd, &statbuf);\n" + end + "\n\treturn error;")
+
+          # Restore the upstream volume-down safe-mode hook for non-kprobe mode.
+          p = "drivers/input/input.c"
+          before(p, "static void input_handle_event(struct input_dev *dev,",
+                 guard + "extern bool ksu_input_hook;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n" + end + "\n")
+          before(p, "\tif (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)",
+                 guard + "\tif (unlikely(READ_ONCE(ksu_input_hook)))\n\t\tksu_handle_input_handle_event(&type, &code, &value);\n" + end + "\n")
+          print("Fogos legacy communication, boot-stage and safe-mode hooks applied.")
+          PY
+          git diff --check
+          git diff -- kernel/reboot.c fs/exec.c fs/read_write.c fs/stat.c drivers/input/input.c
+          # Fogos v3: link native ARM64 syscall wrappers at build time.
+          # Keep sys_call_table const, CFI/LTO enabled, and existing KSU authorization.
+          # No live writes to read-only syscall table; no changes to compat32 dispatch.
+          python3 - <<'PY'
+          from pathlib import Path
+          
+          def once(s, old, new):
+              assert s.count(old) == 1, (old, s.count(old))
+              return s.replace(old, new, 1)
+          
+          p = Path("drivers/kernelsu/hook/syscall_table_hook.c")
+          s = p.read_text()
+          start = s.index("static ksu_syscall_fn_t *ksu_sth_syscall_table")
+          end = s.index("// init exec tracker for the table hook scheme:", start)
+          # Call the original native ARM64 syscall implementations directly.
+          # These have the identical pt_regs ABI used in arch/arm64/kernel/sys.c.
+          s = s[:start] + """/* Fogos: static syscall integration, no runtime patching. */
+          extern long __arm64_sys_execve(const struct pt_regs *regs);
+          extern long __arm64_sys_execveat(const struct pt_regs *regs);
+          extern long __arm64_sys_faccessat(const struct pt_regs *regs);
+          extern long __arm64_sys_newfstatat(const struct pt_regs *regs);
+          extern long __arm64_sys_statx(const struct pt_regs *regs);
+          
+          static inline long ksu_sth_call_orig(int nr, const struct pt_regs *regs)
+          {
+              switch (nr) {
+              case __NR_execve: return __arm64_sys_execve(regs);
+              case __NR_execveat: return __arm64_sys_execveat(regs);
+              case __NR_faccessat: return __arm64_sys_faccessat(regs);
+              case __NR_newfstatat: return __arm64_sys_newfstatat(regs);
+              case __NR_statx: return __arm64_sys_statx(regs);
+              default: return -ENOSYS;
+              }
+          }
+          
+          """ + s[end:]
+          
+          for name in ("execve", "execveat", "faccessat", "newfstatat"):
+              s = once(s, "static long ksu_sth_" + name + "(const struct pt_regs *regs)",
+                       "long ksu_sth_" + name + "(const struct pt_regs *regs)")
+          
+          # execveat(fd, path, argv, envp, flags): flags is argument 5, not 4.
+          s = once(s, "(int)PT_REGS_SYSCALL_PARM4(regs) == 0) {",
+                   "(int)PT_REGS_PARM5(regs) == 0) {")
+          
+          start = s.index("void __init ksu_syscall_table_hook_init(void)")
+          end = s.index("#else // !KSU_SYSCALL_TABLE_HOOK", start)
+          s = s[:start] + """/* Modern userspace can query file metadata through statx. */
+          long ksu_sth_statx(const struct pt_regs *regs)
+          {
+              int *dfd = (int *)&PT_REGS_PARM1(regs);
+              const char __user **filename_user =
+                  (const char __user **)&PT_REGS_PARM2(regs);
+              int *flags = (int *)&PT_REGS_PARM3(regs);
+          
+              ksu_handle_stat(dfd, filename_user, flags);
+              return __arm64_sys_statx(regs);
+          }
+          
+          void __init ksu_syscall_table_hook_init(void)
+          {
+              ksu_init_symbol_resolver();
+              pr_info("sth: Fogos static ARM64 hooks active (5 syscalls)\\n");
+          }
+          
+          void __exit ksu_syscall_table_hook_exit(void)
+          {
+              /* Built-in static hooks have no runtime table changes to restore. */
+          }
+          
+          """ + s[end:]
+          # The wrappers still use untagged_addr; its fallback was in the removed block.
+          s = once(s, "// init exec tracker for the table hook scheme:",
+                   "#ifndef untagged_addr\n#define untagged_addr(addr) (addr)\n#endif\n\n// init exec tracker for the table hook scheme:")
+          p.write_text(s)
+          
+          p = Path("arch/arm64/kernel/sys.c")
+          s = p.read_text()
+          anchor = "#undef __SYSCALL\n#define __SYSCALL(nr, sym)\t[nr] = __arm64_##sym,"
+          names = ("execve", "execveat", "faccessat", "newfstatat", "statx")
+          decls = "\n".join("extern long ksu_sth_" + n + "(const struct pt_regs *regs);" for n in names)
+          aliases = "\n".join("#define __arm64_sys_" + n + " ksu_sth_" + n for n in names)
+          # Original syscall prototypes have already been generated above this point.
+          s = once(s, anchor, "#ifdef CONFIG_KSU_SYSCALL_TABLE_HOOK\n" + decls + "\n" + aliases + "\n#endif\n\n" + anchor)
+          p.write_text(s)
+          
+          # In the static table hook the caller is in normal syscall/process context,
+          # so allow a faulting pathname read if the nofault helper misses a user page.
+          # Other hook modes retain their existing behavior; authorization is unchanged.
+          p = Path("drivers/kernelsu/feature/sucompat.c")
+          s = p.read_text()
+          old = "strncpy_from_user_nofault(path, *filename_user, sizeof(path));"
+          assert s.count(old) == 2
+          s = s.replace(old, """#ifdef KSU_SYSCALL_TABLE_HOOK
+              if (strncpy_from_user(path, (const char __user *)untagged_addr((unsigned long)*filename_user), sizeof(path)) < 0)
+                  return 0;
+          #else
+              if (strncpy_from_user_nofault(path, *filename_user, sizeof(path)) < 0)
+                  return 0;
+          #endif""")
+          s = once(s, "ret = strncpy_from_user_nofault(path, fn, sizeof(path));\n\tif (ret < 0 && preempt_count()) {",
+                   "#ifdef KSU_SYSCALL_TABLE_HOOK\n\tret = strncpy_from_user(path, fn, sizeof(path));\n#else\n\tret = strncpy_from_user_nofault(path, fn, sizeof(path));\n\tif (ret < 0 && preempt_count()) {")
+          s = once(s, "\t\tpreempt_disable_notrace();\n\t}\n\n\tif (ret < 0) {",
+                   "\t\tpreempt_disable_notrace();\n\t}\n#endif\n\n\tif (ret < 0) {")
+          p.write_text(s)
+          
+          assert "#define KERNEL_SU_UAPI_VERSION 6" in Path("KernelSU-Next/uapi/supercall.h").read_text()
+          print("Fogos v3: native static syscall hooks; execveat flags corrected; UAPI 6 preserved.")
+          PY
+          git diff --check
+          git -C KernelSU-Next diff --check
+          git diff -- arch/arm64/kernel/sys.c
+          git -C KernelSU-Next diff -- kernel/hook/syscall_table_hook.c kernel/feature/sucompat.c
+          grep -q '^config KSU_SYSCALL_TABLE_HOOK$' drivers/kernelsu/Kconfig
+          mkdir -p out
+          cp ../stock/V1UGS35H.75-14-6-2-4/kernel.config out/.config
+          : > .scmversion
+          scripts/config --file out/.config --set-str LOCALVERSION '-moto-17304-ga0de13f1d3b1' -d LOCALVERSION_AUTO -d DEBUG_INFO
+          scripts/config --file out/.config -e KSU -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -e KSU_SYSCALL_TABLE_HOOK -d KSU_DEBUG
+      - name: Android Clang
+        run: |
+          set -eu
+          mkdir clang
+          curl -fLsS --retry 2 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz | tar xz -C clang
+          clang/bin/clang --version | tee clang-version.txt
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+      - name: Configure and build
+        run: |
+          set -euxo pipefail
+          cd kernel
+          export ARCH=arm64
+          args=(O=out ARCH=arm64 CC=clang CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=clang)
+          make "${args[@]}" olddefconfig
+          for config in KSU KSU_SYSCALL_TABLE_HOOK MODVERSIONS CFI_CLANG LTO_CLANG; do
+            grep -qx "CONFIG_${config}=y" out/.config
+          done
+          grep -qx '# CONFIG_KSU_DISABLE_MANAGER is not set' out/.config
+          grep -qx '# CONFIG_KSU_DISABLE_POLICY is not set' out/.config
+          grep -qx '# CONFIG_KSU_DEBUG is not set' out/.config
+          test "$(make -s "${args[@]}" kernelrelease)" = '5.4.295-moto-17304-ga0de13f1d3b1'
+          # Make the preinit runner's UAPI headers available deterministically.
+          make -j"$(nproc)" "${args[@]}" headers_install
+          test -s out/usr/include/linux/unistd.h
+          git diff > ../motorola-ksu.patch
+          git -C KernelSU-Next diff > ../ksunext-local.patch
+          # Temporary boot uses the existing vendor modules. Avoid rebuilding
+          # and linking large .ko files; vmlinux modpost exports kernel CRCs.
+          df -h "$GITHUB_WORKSPACE"
+          ulimit -c 0
+          make -j"$(nproc)" "${args[@]}" Image
+          test -s out/arch/arm64/boot/Image
+          test -s out/Module.symvers
+          test -s out/System.map
+          for hook in execve execveat faccessat newfstatat statx; do
+            grep -Eq "[[:space:]]ksu_sth_${hook}([.]|$)" out/System.map
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import gzip
+          image = Path("out/arch/arm64/boot/Image").read_bytes()
+          assert image[56:60] == b"ARMd", "Not a raw ARM64 Image"
+          assert b"5.4.295-moto-17304-ga0de13f1d3b1" in image
+          start = image.index(b"IKCFG_ST") + 8
+          end = image.index(b"IKCFG_ED", start)
+          cfg = set(gzip.decompress(image[start:end]).splitlines())
+          for key in ("KSU", "KSU_SYSCALL_TABLE_HOOK", "MODVERSIONS", "CFI_CLANG", "LTO_CLANG", "HEADERS_INSTALL"):
+              assert ("CONFIG_" + key + "=y").encode() in cfg, key
+          print("Verified Image:", len(image), "bytes")
+          PY
+          df -h "$GITHUB_WORKSPACE"
+      - name: Report exported ABI only
+        if: always() && hashFiles('kernel/out/Module.symvers') != ''
+        run: |
+          set -eu
+          mkdir report
+          cp kernel/out/Module.symvers report/
+          cp kernel/out/.config report/candidate.config
+          LC_ALL=C awk '$3=="vmlinux" {print tolower($1) "\t" $2}' report/Module.symvers | LC_ALL=C sort -k2,2 > report/exports
+          wc -l report/exports
+          sha256sum report/exports
+          echo 'Candidate only. No device images or flash packages.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('report/exports') != ''
+        with:
+          name: retbr-abi
+          path: report/
+          retention-days: 2
